@@ -656,6 +656,7 @@
     }
 
     params.pageToken = nextPageToken || '';
+    params.seenChannelIds = allResults.map(ch => ch.id);
 
     setLoading(true);
     try {
@@ -691,7 +692,7 @@
       if (page > 0 && !nextPageToken) break;
       if (stopRequested) { showToast(`Stopped. ${allResults.length} channels loaded.`); break; }
       setLoading(true, `Loading… ${allResults.length} channels so far`);
-      const params = { ...collectParams(), pageToken: nextPageToken || '' };
+      const params = { ...collectParams(), pageToken: nextPageToken || '', seenChannelIds: allResults.map(ch => ch.id) };
       try {
         const resp = await fetch('/api/search', {
           method: 'POST',

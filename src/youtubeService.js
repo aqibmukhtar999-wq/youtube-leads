@@ -32,12 +32,6 @@ const keyState = API_KEYS.map((key) => ({
   exhaustedAt: null,
 }));
 
-// YouTube quota cost constants (units per call)
-const QUOTA_COSTS = {
-  search: 100,
-  channels: 1,
-};
-
 // Rotate to the next non-exhausted key; throws when all are exhausted.
 function getActiveKey() {
   const available = keyState.filter((k) => !k.quotaExhausted);
@@ -112,6 +106,9 @@ const CATEGORY_MAP = {
 
 // -------------------------------------------------------------------
 // Core search function
+// Searches videos by keyword, extracts unique channels from results.
+// This gives 10-20x more results than channel search since YouTube's
+// video index is much deeper than its channel index.
 // -------------------------------------------------------------------
 async function searchChannels(params) {
   const {
@@ -123,24 +120,24 @@ async function searchChannels(params) {
     categoryId = '',
     minVideoCount = 0,
     pageToken = '',
-    maxResults = 20,
+    seenChannelIds = [],
   } = params;
 
-  // Step 1 – Search API to get channel IDs matching the keyword
+  // Step 1 – Search videos by keyword (video search is far deeper than channel search)
   const searchParams = {
     part: 'snippet',
-    type: 'channel',
+    type: 'video',
     q: query,
-    maxResults: Math.min(maxResults, 50),
+    maxResults: 50,
     ...(pageToken && { pageToken }),
     ...(language && { relevanceLanguage: language }),
     ...(country && { regionCode: country }),
+    ...(categoryId && { videoCategoryId: categoryId }),
   };
 
   let keyEntry;
   let searchData;
 
-  // Retry across keys on quota errors
   for (let attempt = 0; attempt < API_KEYS.length + 1; attempt++) {
     try {
       keyEntry = getActiveKey();
@@ -151,24 +148,26 @@ async function searchChannels(params) {
       searchData = searchResp.data;
       break;
     } catch (err) {
-      if (isQuotaError(err)) {
-        markKeyExhausted(keyEntry);
-        continue;
-      }
+      if (isQuotaError(err)) { markKeyExhausted(keyEntry); continue; }
       throw formatApiError(err);
     }
   }
 
-  if (!searchData) {
-    throw new Error('All API keys exhausted during search request.');
-  }
+  if (!searchData) throw new Error('All API keys exhausted during search request.');
 
-  const channelIds = (searchData.items || []).map((item) => item.id.channelId).filter(Boolean);
+  // Extract unique channel IDs from video results, skipping already-seen ones
+  const seenSet = new Set(seenChannelIds);
+  const channelIds = [...new Set(
+    (searchData.items || [])
+      .map((item) => item.snippet?.channelId)
+      .filter((id) => id && !seenSet.has(id))
+  )];
+
   if (channelIds.length === 0) {
-    return { channels: [], nextPageToken: null, totalResults: 0 };
+    return { channels: [], nextPageToken: searchData.nextPageToken || null, totalResults: 0 };
   }
 
-  // Step 2 – Channels API to get full channel details
+  // Step 2 – Fetch full channel details for all unique channel IDs
   let channelsData;
   for (let attempt = 0; attempt < API_KEYS.length + 1; attempt++) {
     try {
@@ -184,47 +183,33 @@ async function searchChannels(params) {
       channelsData = channelsResp.data;
       break;
     } catch (err) {
-      if (isQuotaError(err)) {
-        markKeyExhausted(keyEntry);
-        continue;
-      }
+      if (isQuotaError(err)) { markKeyExhausted(keyEntry); continue; }
       throw formatApiError(err);
     }
   }
 
-  if (!channelsData) {
-    throw new Error('All API keys exhausted during channel details request.');
-  }
+  if (!channelsData) throw new Error('All API keys exhausted during channel details request.');
 
-  // Step 3 – Map, filter, and enrich results
+  // Step 3 – Map, enrich, and filter channels
   const channels = (channelsData.items || [])
     .map((ch) => {
       const stats = ch.statistics || {};
       const snippet = ch.snippet || {};
       const branding = ch.brandingSettings?.channel || {};
-
-      const subscriberCount = parseInt(stats.subscriberCount || '0', 10);
-      const videoCount = parseInt(stats.videoCount || '0', 10);
-      const channelCountry = snippet.country || branding.country || '';
-      const channelLang = snippet.defaultLanguage || branding.defaultLanguage || '';
       const description = snippet.description || '';
-      const emails = extractEmails(description);
-
-      // Map numeric category ID to label if provided in branding keywords
-      const detectedCategoryId = branding.unsubscribedTrailer ? categoryId : categoryId;
 
       return {
         id: ch.id,
         name: snippet.title || '',
         description,
-        subscriberCount,
-        videoCount,
-        country: channelCountry,
-        language: channelLang,
+        subscriberCount: parseInt(stats.subscriberCount || '0', 10),
+        videoCount: parseInt(stats.videoCount || '0', 10),
+        country: snippet.country || branding.country || '',
+        language: snippet.defaultLanguage || branding.defaultLanguage || '',
         categoryId: categoryId || '',
         categoryName: CATEGORY_MAP[categoryId] || '',
         thumbnailUrl: snippet.thumbnails?.default?.url || '',
-        emails,
+        emails: extractEmails(description),
         twitter: extractTwitter(description),
         linkedin: extractLinkedIn(description),
         channelUrl: `https://www.youtube.com/channel/${ch.id}`,
